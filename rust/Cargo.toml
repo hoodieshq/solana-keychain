@@ -36,6 +36,7 @@ cdp = [
     "dep:hex",
 ]
 dfns = ["dep:reqwest", "dep:hex", "dep:ed25519-dalek", "dep:p256", "dep:sha2", "dep:rsa"]
+fordefi = ["dep:reqwest", "dep:p256", "dep:hex", "dep:uuid"]
 all = [
     "memory",
     "vault",
@@ -48,6 +49,7 @@ all = [
     "para",
     "crossmint",
     "dfns",
+    "fordefi",
 ]
 
 # SDK version selection (mutually exclusive)

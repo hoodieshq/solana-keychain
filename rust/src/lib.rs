@@ -63,6 +63,8 @@ pub mod cdp;
 pub mod crossmint;
 #[cfg(feature = "dfns")]
 pub mod dfns;
+#[cfg(feature = "fordefi")]
+pub mod fordefi;
 #[cfg(feature = "para")]
 pub mod para;
 
@@ -99,6 +101,8 @@ pub use cdp::{CdpSigner, CdpSignerConfig};
 pub use crossmint::{CrossmintSigner, CrossmintSignerConfig};
 #[cfg(feature = "dfns")]
 pub use dfns::{DfnsSigner, DfnsSignerConfig};
+#[cfg(feature = "fordefi")]
+pub use fordefi::{FordefiSigner, FordefiSignerConfig};
 #[cfg(feature = "para")]
 pub use para::{ParaSigner, ParaSignerConfig};
 
