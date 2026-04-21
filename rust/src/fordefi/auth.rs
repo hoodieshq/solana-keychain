@@ -47,7 +47,7 @@ pub fn sign_request(
 ) -> (String, String) {
     let timestamp_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
+        .expect("system clock is before UNIX_EPOCH")
         .as_millis()
         .to_string();
     let payload = format!("{path}|{timestamp_ms}|{body}");
