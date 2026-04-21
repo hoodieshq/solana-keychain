@@ -17,6 +17,7 @@
 //! - `para`: Para MPC wallet integration
 //! - `dfns`: Dfns Wallet API integration
 //! - `crossmint`: Crossmint wallet integration
+//! - `fordefi`: Fordefi API integration
 //! - `all`: Enable all signer backends
 //!
 //! ## SDK Version Selection
@@ -117,11 +118,12 @@ pub use para::{ParaSigner, ParaSignerConfig};
     feature = "gcp_kms",
     feature = "cdp",
     feature = "dfns",
+    feature = "fordefi",
     feature = "para",
     feature = "crossmint"
 )))]
 compile_error!(
-    "At least one signer backend feature must be enabled: memory, vault, privy, turnkey, aws_kms, fireblocks, gcp_kms, cdp, para, dfns, or crossmint"
+    "At least one signer backend feature must be enabled: memory, vault, privy, turnkey, aws_kms, fireblocks, gcp_kms, cdp, para, dfns, fordefi, or crossmint"
 );
 
 /// Unified signer enum supporting multiple backends
@@ -151,6 +153,8 @@ pub enum Signer {
     Cdp(CdpSigner),
     #[cfg(feature = "dfns")]
     Dfns(DfnsSigner),
+    #[cfg(feature = "fordefi")]
+    Fordefi(FordefiSigner),
     #[cfg(feature = "para")]
     Para(ParaSigner),
     #[cfg(feature = "crossmint")]
@@ -320,6 +324,14 @@ impl Signer {
         Ok(Self::Dfns(signer))
     }
 
+    /// Create a Fordefi signer (requires initialization)
+    #[cfg(feature = "fordefi")]
+    pub async fn from_fordefi(config: FordefiSignerConfig) -> Result<Self, SignerError> {
+        let mut signer = FordefiSigner::new(config)?;
+        signer.init().await?;
+        Ok(Self::Fordefi(signer))
+    }
+
     /// Create a Crossmint signer (requires initialization)
     #[cfg(feature = "crossmint")]
     pub async fn from_crossmint(config: CrossmintSignerConfig) -> Result<Self, SignerError> {
@@ -358,6 +370,8 @@ impl SolanaSigner for Signer {
             Signer::Cdp(s) => s.pubkey(),
             #[cfg(feature = "dfns")]
             Signer::Dfns(s) => s.pubkey(),
+            #[cfg(feature = "fordefi")]
+            Signer::Fordefi(s) => s.pubkey(),
             #[cfg(feature = "para")]
             Signer::Para(s) => s.pubkey(),
             #[cfg(feature = "crossmint")]
@@ -395,6 +409,8 @@ impl SolanaSigner for Signer {
             Signer::Cdp(s) => s.sign_transaction(tx).await,
             #[cfg(feature = "dfns")]
             Signer::Dfns(s) => s.sign_transaction(tx).await,
+            #[cfg(feature = "fordefi")]
+            Signer::Fordefi(s) => s.sign_transaction(tx).await,
             #[cfg(feature = "para")]
             Signer::Para(s) => s.sign_transaction(tx).await,
             #[cfg(feature = "crossmint")]
@@ -429,6 +445,8 @@ impl SolanaSigner for Signer {
             Signer::Cdp(s) => s.sign_message(message).await,
             #[cfg(feature = "dfns")]
             Signer::Dfns(s) => s.sign_message(message).await,
+            #[cfg(feature = "fordefi")]
+            Signer::Fordefi(s) => s.sign_message(message).await,
             #[cfg(feature = "para")]
             Signer::Para(s) => s.sign_message(message).await,
             #[cfg(feature = "crossmint")]
@@ -463,6 +481,8 @@ impl SolanaSigner for Signer {
             Signer::Cdp(s) => s.is_available().await,
             #[cfg(feature = "dfns")]
             Signer::Dfns(s) => s.is_available().await,
+            #[cfg(feature = "fordefi")]
+            Signer::Fordefi(s) => s.is_available().await,
             #[cfg(feature = "para")]
             Signer::Para(s) => s.is_available().await,
             #[cfg(feature = "crossmint")]
