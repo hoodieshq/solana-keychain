@@ -1,9 +1,4 @@
 //! Fordefi API signer integration.
-//!
-//! `sign_transaction` is wired in this commit with a scoped integrity
-//! check — blockhash rewrite and prepended `ComputeBudget` instructions
-//! are accepted, every other remote mutation is rejected. `init`,
-//! `sign_message`, and `is_available` remain stubs for now
 
 mod auth;
 mod types;
@@ -16,11 +11,13 @@ use crate::sdk_adapter::{
 use crate::traits::{SignTransactionResult, SolanaSigner};
 use crate::transaction_util::TransactionUtil;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
+use std::str::FromStr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use types::{
-    CreateTransactionRequest, CreateTransactionResponse, SolanaTransactionDetails,
-    TransactionResponse, TransactionState,
+    CreateMessageRequest, CreateTransactionRequest, CreateTransactionResponse, MessageResponse,
+    MessageState, SolanaMessageDetails, SolanaTransactionDetails, TransactionResponse,
+    TransactionState, VaultResponse,
 };
 use zeroize::Zeroizing;
 
@@ -148,11 +145,40 @@ impl FordefiSigner {
     /// Initialize the signer by fetching the vault's Solana public key
     /// from Fordefi.
     ///
-    /// Stub — lands in a later commit.
+    /// `GET /api/v1/vaults/{vault_id}` with Bearer auth. Validates that the
+    /// vault's `type` is `"solana"` and decodes the base58 `address` field
+    /// into a [`Pubkey`] stored on `self`. Must be called before
+    /// [`SolanaSigner::pubkey`], [`SolanaSigner::sign_transaction`], or
+    /// [`SolanaSigner::sign_message`]. [`SolanaSigner::pubkey`] panics if
+    /// called first; the signing methods return [`SignerError::ConfigError`]
+    /// in that situation instead.
     pub async fn init(&mut self) -> Result<(), SignerError> {
-        Err(SignerError::Other(
-            "FordefiSigner::init is not yet implemented".to_string(),
-        ))
+        let path = format!("/api/v1/vaults/{}", self.vault_id);
+        let response: VaultResponse = self.get_json(&path).await?;
+
+        if response.type_ != "solana" {
+            return Err(SignerError::ConfigError(format!(
+                "Fordefi vault {} has type {:?}; expected \"solana\"",
+                self.vault_id, response.type_
+            )));
+        }
+
+        let address = response.address.ok_or_else(|| {
+            SignerError::InvalidPublicKey(format!(
+                "Fordefi vault {} returned no address field",
+                self.vault_id
+            ))
+        })?;
+        let pubkey = Pubkey::from_str(&address).map_err(|_| {
+            SignerError::InvalidPublicKey(format!(
+                "Fordefi vault {} returned an address that is not valid base58 \
+                 or not 32 bytes",
+                self.vault_id
+            ))
+        })?;
+
+        self.public_key = Some(pubkey);
+        Ok(())
     }
 
     /// Return the vault's Solana public key, or a descriptive error if
@@ -198,8 +224,7 @@ impl FordefiSigner {
             .get(&url)
             .header("Authorization", format!("Bearer {}", self.access_token))
             .send()
-            .await
-            .map_err(|e| SignerError::HttpError(e.to_string()))?;
+            .await?;
         if !response.status().is_success() {
             return Err(remote_error_from_response(response, &format!("Fordefi GET {path}")).await);
         }
@@ -269,6 +294,55 @@ impl FordefiSigner {
         }
     }
 
+    /// Poll `GET /api/v1/transactions/{tx_id}` until a Fordefi message-signing
+    /// request yields a signature or hits a terminal failure.
+    ///
+    /// Uses the `NonPushableTransactionState` machine (distinct terminal
+    /// set from the pushable transaction flow). Exits on `Signed` as soon as
+    /// the `signatures` array is populated — per spec `Signed` is
+    /// non-terminal here, but the signature is already available, so waiting
+    /// for `Completed` would be extra latency for no benefit.
+    async fn poll_message(&self, tx_id: &str) -> Result<MessageResponse, SignerError> {
+        let deadline = Instant::now() + Duration::from_millis(self.poll_timeout_ms);
+        let path = format!("/api/v1/transactions/{tx_id}");
+        loop {
+            let response: MessageResponse = self.get_json(&path).await?;
+            match &response.state {
+                MessageState::Signed | MessageState::Completed => return Ok(response),
+                state @ (MessageState::Aborted
+                | MessageState::ErrorSigning
+                | MessageState::Dropped
+                | MessageState::ErrorSubmittingToProvider) => {
+                    return Err(SignerError::SigningFailed(format!(
+                        "Fordefi message {tx_id} ended in terminal failure state {state:?} \
+                         (see Fordefi dashboard for details)"
+                    )));
+                }
+                MessageState::WaitingForApproval
+                | MessageState::WaitingForSigningTrigger
+                | MessageState::Approved
+                | MessageState::FinalizedForSigning
+                | MessageState::SentToProvider => {
+                    if Instant::now() >= deadline {
+                        return Err(SignerError::RemoteApiError(format!(
+                            "Fordefi polling timeout after {}ms for message {tx_id} — \
+                             signing request may still complete server-side; \
+                             check the Fordefi dashboard or re-poll the transaction id.",
+                            self.poll_timeout_ms
+                        )));
+                    }
+                    tokio::time::sleep(Duration::from_millis(self.poll_interval_ms)).await;
+                }
+                MessageState::Unknown(state) => {
+                    return Err(SignerError::SigningFailed(format!(
+                        "Fordefi returned unknown message state {state:?} for {tx_id} — \
+                         this indicates a Fordefi API schema drift; the adapter needs an update"
+                    )));
+                }
+            }
+        }
+    }
+
     /// Issue a signed POST request to `{api_base_url}{path}`.
     ///
     /// Attaches `Authorization: Bearer`, `X-Signature` (DER-base64
@@ -296,20 +370,17 @@ impl FordefiSigner {
         if let Some(id) = idempotence_id {
             request = request.header("X-Idempotence-Id", id);
         }
-        // NOTE: `?` on reqwest errors requires the `fordefi` feature to
-        // be added to the `From<reqwest::Error>` cfg gate in `error.rs`;
-        // per the commit plan that wiring lands in the future. Until then,
-        // convert reqwest errors to `SignerError` inline.
-        request
-            .body(body.to_string())
-            .send()
-            .await
-            .map_err(|e| SignerError::HttpError(e.to_string()))
+        Ok(request.body(body.to_string()).send().await?)
     }
 }
 
 #[async_trait::async_trait]
 impl SolanaSigner for FordefiSigner {
+    /// # Panics
+    ///
+    /// Panics if [`FordefiSigner::init`] has not been called successfully.
+    /// The signing methods return [`SignerError::ConfigError`] in that
+    /// situation instead.
     fn pubkey(&self) -> Pubkey {
         self.public_key.expect("FordefiSigner not initialized")
     }
@@ -424,15 +495,74 @@ impl SolanaSigner for FordefiSigner {
         ))
     }
 
-    async fn sign_message(&self, _message: &[u8]) -> Result<Signature, SignerError> {
-        Err(SignerError::Other(
-            "FordefiSigner::sign_message is not yet implemented".to_string(),
-        ))
+    async fn sign_message(&self, message: &[u8]) -> Result<Signature, SignerError> {
+        let public_key = self.require_public_key()?;
+
+        let body = CreateMessageRequest {
+            vault_id: self.vault_id.clone(),
+            signer_type: "api_signer",
+            type_: "solana_message",
+            sign_mode: "auto",
+            details: SolanaMessageDetails {
+                type_: "personal_message_type",
+                chain: self.chain,
+                raw_data: STANDARD.encode(message),
+            },
+        };
+        let body_json = serde_json::to_string(&body)?;
+        let idempotence_id = uuid::Uuid::new_v4().to_string();
+
+        let tx_id = self.post_transaction(&body_json, &idempotence_id).await?;
+        let response = self.poll_message(&tx_id).await?;
+
+        let sig_data = response
+            .signatures
+            .as_deref()
+            .and_then(|s| s.first())
+            .ok_or_else(|| {
+                SignerError::SigningFailed(format!(
+                    "Fordefi message {tx_id} reached terminal state without signatures"
+                ))
+            })?;
+        let decoded = STANDARD.decode(&sig_data.data).map_err(|e| {
+            SignerError::SerializationError(format!(
+                "Fordefi signature not valid base64 for {tx_id}: {e}"
+            ))
+        })?;
+        let sig_bytes: [u8; 64] = decoded.try_into().map_err(|v: Vec<u8>| {
+            SignerError::SigningFailed(format!(
+                "Fordefi returned a {}-byte signature for {tx_id}; expected 64",
+                v.len()
+            ))
+        })?;
+        let signature = Signature::from(sig_bytes);
+
+        // Verify against the original caller-provided bytes. Fordefi does
+        // not mutate message payloads (no blockhash to refresh), so a
+        // failing verification means Fordefi returned an invalid signature
+        // — reject without surfacing it to the caller.
+        if !signature.verify(&public_key.to_bytes(), message) {
+            return Err(SignerError::SigningFailed(
+                "Fordefi returned an invalid signature for the message".to_string(),
+            ));
+        }
+        Ok(signature)
     }
 
     async fn is_available(&self) -> bool {
-        // TODO: Implement later
-        false
+        // Uninitialized signers cannot produce a valid `pubkey()` response;
+        // treat that as "not ready" rather than round-tripping to Fordefi.
+        if self.public_key.is_none() {
+            return false;
+        }
+        let path = format!("/api/v1/vaults/{}", self.vault_id);
+        match self.get_json::<VaultResponse>(&path).await {
+            Ok(vault) => vault.type_ == "solana",
+            Err(e) => {
+                log::error!("Fordefi is_available vault probe failed: {e}");
+                false
+            }
+        }
     }
 }
 
@@ -569,6 +699,10 @@ fn assert_only_documented_mutations(local: &Message, remote: &Message) -> Result
 async fn remote_error_from_response(response: reqwest::Response, ctx: &str) -> SignerError {
     let status = response.status().as_u16();
     let body = response.text().await.unwrap_or_default();
+    #[cfg(feature = "unsafe-debug")]
+    log::error!("Fordefi {ctx} error - status: {status}, response: {body}");
+    #[cfg(not(feature = "unsafe-debug"))]
+    log::error!("Fordefi {ctx} error - status: {status}");
     SignerError::RemoteApiError(format!("{ctx} returned HTTP {status}: {body}"))
 }
 
@@ -1893,6 +2027,676 @@ mod tests {
                 }
                 other => panic!("expected RemoteApiError with body, got {other:?}"),
             }
+        }
+
+        #[tokio::test]
+        async fn test_sign_transaction_leaves_tx_unchanged_on_integrity_failure() {
+            // Decision #21 parity for the integrity-check failure path:
+            // pairs with test_sign_transaction_rejects_invalid_signature_before_mutating_tx
+            // (verify-failure half). If the remote message fails the
+            // integrity check, the caller's `tx` must be unchanged —
+            // in particular the blockhash must not have been refreshed,
+            // and no signature must have been attached.
+            let mock_server = MockServer::start().await;
+            let keypair = test_vault_keypair();
+            let fee_payer = keypair_pubkey(&keypair);
+            let signer = initialized_signer_for(&mock_server, fee_payer);
+
+            let local_msg = plain_transfer_message(&fee_payer);
+            let original_blockhash = local_msg.recent_blockhash;
+
+            // Construct a tampered remote that flips an interior
+            // account_key — breaks the strict-prefix requirement.
+            let mut tampered_remote = local_msg.clone();
+            tampered_remote.recent_blockhash = Hash::new_from_array([13u8; 32]);
+            let last_index = tampered_remote.account_keys.len() - 1;
+            tampered_remote.account_keys.swap(0, last_index);
+            // Signature is computed over the tampered bytes so the
+            // failure we hit is the integrity check, not signature
+            // verification.
+            let remote_tx = sign_as_remote(tampered_remote, &keypair);
+            mount_happy_path(&mock_server, &remote_tx, &["signed"]).await;
+
+            let mut tx = Transaction {
+                signatures: vec![],
+                message: local_msg.clone(),
+            };
+            match signer.sign_transaction(&mut tx).await {
+                Err(SignerError::SigningFailed(_)) => {}
+                other => panic!("expected SigningFailed for integrity failure, got {other:?}"),
+            }
+            // `tx` is byte-equivalent to the caller's input.
+            assert_eq!(tx.message.recent_blockhash, original_blockhash);
+            assert_eq!(tx.message.account_keys, local_msg.account_keys);
+            assert_eq!(tx.message.instructions, local_msg.instructions);
+            assert!(
+                tx.signatures.is_empty()
+                    || tx.signatures.iter().all(|s| *s == Signature::default())
+            );
+        }
+    }
+
+    // ---- init tests ---------------------------------------------------
+
+    mod init_tests {
+        use super::signer_for;
+        use crate::error::SignerError;
+        use crate::sdk_adapter::{keypair_from_seed, keypair_pubkey};
+        use serde_json::json;
+        use wiremock::{
+            matchers::{method, path as mock_path},
+            Mock, MockServer, ResponseTemplate,
+        };
+
+        const VAULT_PATH: &str = "/api/v1/vaults/test-vault";
+
+        #[tokio::test]
+        async fn test_init_fetches_pubkey_from_solana_vault() {
+            let mock_server = MockServer::start().await;
+            let vault_key = keypair_from_seed(&[3u8; 32]).unwrap();
+            let vault_pubkey = keypair_pubkey(&vault_key);
+
+            Mock::given(method("GET"))
+                .and(mock_path(VAULT_PATH))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "id": "test-vault",
+                    "type": "solana",
+                    "address": vault_pubkey.to_string(),
+                })))
+                .expect(1)
+                .mount(&mock_server)
+                .await;
+
+            let mut signer = signer_for(&mock_server);
+            signer.init().await.expect("init should succeed");
+            assert_eq!(signer.public_key, Some(vault_pubkey));
+        }
+
+        #[tokio::test]
+        async fn test_init_rejects_non_solana_vault() {
+            // A mis-paired vault_id (e.g., an EVM vault) must fail loudly
+            // at init time rather than producing a non-Solana `Pubkey`
+            // that would fail later in a confusing way.
+            let mock_server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(mock_path(VAULT_PATH))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "id": "test-vault",
+                    "type": "evm",
+                    "address": "0x1234567890abcdef1234567890abcdef12345678",
+                })))
+                .expect(1)
+                .mount(&mock_server)
+                .await;
+
+            let mut signer = signer_for(&mock_server);
+            match signer.init().await {
+                Err(SignerError::ConfigError(msg)) => {
+                    assert!(
+                        msg.contains("evm"),
+                        "error must identify the wrong type: {msg}"
+                    );
+                }
+                other => panic!("expected ConfigError for non-solana vault, got {other:?}"),
+            }
+            assert!(signer.public_key.is_none());
+        }
+
+        #[tokio::test]
+        async fn test_init_rejects_invalid_address() {
+            let mock_server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(mock_path(VAULT_PATH))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "id": "test-vault",
+                    "type": "solana",
+                    "address": "not-valid-base58!!!",
+                })))
+                .expect(1)
+                .mount(&mock_server)
+                .await;
+
+            let mut signer = signer_for(&mock_server);
+            match signer.init().await {
+                Err(SignerError::InvalidPublicKey(_)) => {}
+                other => panic!("expected InvalidPublicKey, got {other:?}"),
+            }
+            assert!(signer.public_key.is_none());
+        }
+
+        #[tokio::test]
+        async fn test_init_rejects_missing_address() {
+            let mock_server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(mock_path(VAULT_PATH))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "id": "test-vault",
+                    "type": "solana",
+                })))
+                .expect(1)
+                .mount(&mock_server)
+                .await;
+
+            let mut signer = signer_for(&mock_server);
+            match signer.init().await {
+                Err(SignerError::InvalidPublicKey(_)) => {}
+                other => panic!("expected InvalidPublicKey for missing address, got {other:?}"),
+            }
+        }
+
+        #[tokio::test]
+        async fn test_init_surfaces_http_error_body() {
+            // Operators investigating a failing deploy (e.g. revoked
+            // token, wrong vault id) need the server's body to diagnose
+            // the failure — same contract as sign_transaction's POST/GET
+            // paths.
+            let mock_server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(mock_path(VAULT_PATH))
+                .respond_with(ResponseTemplate::new(403).set_body_json(json!({
+                    "error": { "message": "vault access denied" }
+                })))
+                .expect(1)
+                .mount(&mock_server)
+                .await;
+
+            let mut signer = signer_for(&mock_server);
+            match signer.init().await {
+                Err(SignerError::RemoteApiError(msg)) => {
+                    assert!(msg.contains("403"), "status must be in error: {msg}");
+                    assert!(
+                        msg.contains("vault access denied"),
+                        "server body must be in error: {msg}"
+                    );
+                }
+                other => panic!("expected RemoteApiError with 403 body, got {other:?}"),
+            }
+        }
+    }
+
+    // ---- sign_message tests -------------------------------------------
+
+    mod sign_message_tests {
+        use super::super::FordefiSigner;
+        use super::signer_for;
+        use crate::error::SignerError;
+        use crate::sdk_adapter::{keypair_from_seed, keypair_pubkey, keypair_sign_message, Pubkey};
+        use crate::traits::SolanaSigner;
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        use serde_json::json;
+        use wiremock::{
+            matchers::{method, path as mock_path, path_regex},
+            Mock, MockServer, ResponseTemplate,
+        };
+
+        const FORDEFI_TX_ID: &str = "msg-abcd";
+        const POST_PATH: &str = "/api/v1/transactions";
+
+        fn initialized_signer(mock_server: &MockServer, pubkey: Pubkey) -> FordefiSigner {
+            let mut signer = signer_for(mock_server);
+            signer.public_key = Some(pubkey);
+            signer.poll_interval_ms = 1;
+            signer.poll_timeout_ms = 2_000;
+            signer
+        }
+
+        async fn mount_post(mock_server: &MockServer) {
+            Mock::given(method("POST"))
+                .and(mock_path(POST_PATH))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_json(json!({"id": FORDEFI_TX_ID})),
+                )
+                .expect(1)
+                .mount(mock_server)
+                .await;
+        }
+
+        async fn mount_get_sequence(mock_server: &MockServer, bodies: Vec<serde_json::Value>) {
+            for body in bodies {
+                Mock::given(method("GET"))
+                    .and(mock_path(format!("/api/v1/transactions/{FORDEFI_TX_ID}")))
+                    .respond_with(ResponseTemplate::new(200).set_body_json(body))
+                    .up_to_n_times(1)
+                    .expect(1)
+                    .mount(mock_server)
+                    .await;
+            }
+        }
+
+        #[tokio::test]
+        async fn test_sign_message_happy_path() {
+            let mock_server = MockServer::start().await;
+            let vault_key = keypair_from_seed(&[7u8; 32]).unwrap();
+            let vault_pubkey = keypair_pubkey(&vault_key);
+            let signer = initialized_signer(&mock_server, vault_pubkey);
+
+            let message = b"hello fordefi";
+            let sig = keypair_sign_message(&vault_key, message);
+
+            mount_post(&mock_server).await;
+            mount_get_sequence(
+                &mock_server,
+                vec![json!({
+                    "id": FORDEFI_TX_ID,
+                    "state": "signed",
+                    "signatures": [{ "data": STANDARD.encode(sig.as_ref()) }],
+                })],
+            )
+            .await;
+
+            let got = signer.sign_message(message).await.expect("sign_message");
+            assert_eq!(got, sig);
+        }
+
+        #[tokio::test]
+        async fn test_sign_message_accepts_completed_terminal_state() {
+            // Messages may transition through `signed` to `completed`.
+            // Both states carry the same signatures; the adapter accepts
+            // either.
+            let mock_server = MockServer::start().await;
+            let vault_key = keypair_from_seed(&[8u8; 32]).unwrap();
+            let vault_pubkey = keypair_pubkey(&vault_key);
+            let signer = initialized_signer(&mock_server, vault_pubkey);
+
+            let message = b"completed state test";
+            let sig = keypair_sign_message(&vault_key, message);
+
+            mount_post(&mock_server).await;
+            mount_get_sequence(
+                &mock_server,
+                vec![json!({
+                    "id": FORDEFI_TX_ID,
+                    "state": "completed",
+                    "signatures": [{ "data": STANDARD.encode(sig.as_ref()) }],
+                })],
+            )
+            .await;
+
+            let got = signer.sign_message(message).await.expect("sign_message");
+            assert_eq!(got, sig);
+        }
+
+        #[tokio::test]
+        async fn test_sign_message_errors_when_not_initialized() {
+            let mock_server = MockServer::start().await;
+            let signer = signer_for(&mock_server);
+
+            match signer.sign_message(b"payload").await {
+                Err(SignerError::ConfigError(_)) => {}
+                other => panic!("expected ConfigError when uninitialized, got {other:?}"),
+            }
+            assert!(mock_server.received_requests().await.unwrap().is_empty());
+        }
+
+        #[tokio::test]
+        async fn test_sign_message_polls_through_waiting_states() {
+            let mock_server = MockServer::start().await;
+            let vault_key = keypair_from_seed(&[9u8; 32]).unwrap();
+            let vault_pubkey = keypair_pubkey(&vault_key);
+            let signer = initialized_signer(&mock_server, vault_pubkey);
+
+            let message = b"polling payload";
+            let sig = keypair_sign_message(&vault_key, message);
+
+            mount_post(&mock_server).await;
+            mount_get_sequence(
+                &mock_server,
+                vec![
+                    json!({ "id": FORDEFI_TX_ID, "state": "waiting_for_approval" }),
+                    json!({ "id": FORDEFI_TX_ID, "state": "approved" }),
+                    json!({ "id": FORDEFI_TX_ID, "state": "sent_to_provider" }),
+                    json!({
+                        "id": FORDEFI_TX_ID,
+                        "state": "signed",
+                        "signatures": [{ "data": STANDARD.encode(sig.as_ref()) }],
+                    }),
+                ],
+            )
+            .await;
+
+            signer
+                .sign_message(message)
+                .await
+                .expect("sign_message should eventually succeed");
+        }
+
+        #[tokio::test]
+        async fn test_sign_message_fails_on_terminal_failure_state() {
+            let mock_server = MockServer::start().await;
+            let vault_key = keypair_from_seed(&[10u8; 32]).unwrap();
+            let vault_pubkey = keypair_pubkey(&vault_key);
+            let signer = initialized_signer(&mock_server, vault_pubkey);
+
+            mount_post(&mock_server).await;
+            mount_get_sequence(
+                &mock_server,
+                vec![json!({ "id": FORDEFI_TX_ID, "state": "aborted" })],
+            )
+            .await;
+
+            match signer.sign_message(b"payload").await {
+                Err(SignerError::SigningFailed(msg)) => {
+                    assert!(
+                        msg.contains("terminal failure"),
+                        "error must identify terminal failure: {msg}"
+                    );
+                }
+                other => panic!("expected SigningFailed for aborted state, got {other:?}"),
+            }
+        }
+
+        #[tokio::test]
+        async fn test_sign_message_fails_on_error_submitting_to_provider() {
+            // Complements "aborted": exercises the second NonPushable-only
+            // terminal arm that didn't overlap with the pushable set.
+            let mock_server = MockServer::start().await;
+            let vault_key = keypair_from_seed(&[11u8; 32]).unwrap();
+            let vault_pubkey = keypair_pubkey(&vault_key);
+            let signer = initialized_signer(&mock_server, vault_pubkey);
+
+            mount_post(&mock_server).await;
+            mount_get_sequence(
+                &mock_server,
+                vec![json!({
+                    "id": FORDEFI_TX_ID,
+                    "state": "error_submitting_to_provider",
+                })],
+            )
+            .await;
+
+            match signer.sign_message(b"payload").await {
+                Err(SignerError::SigningFailed(_)) => {}
+                other => {
+                    panic!("expected SigningFailed for error_submitting_to_provider, got {other:?}")
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn test_sign_message_fails_fast_on_unknown_state() {
+            let mock_server = MockServer::start().await;
+            let vault_key = keypair_from_seed(&[12u8; 32]).unwrap();
+            let vault_pubkey = keypair_pubkey(&vault_key);
+            let signer = initialized_signer(&mock_server, vault_pubkey);
+
+            mount_post(&mock_server).await;
+            mount_get_sequence(
+                &mock_server,
+                vec![json!({
+                    "id": FORDEFI_TX_ID,
+                    "state": "mystery_state",
+                })],
+            )
+            .await;
+
+            match signer.sign_message(b"payload").await {
+                Err(SignerError::SigningFailed(msg)) => {
+                    assert!(
+                        msg.contains("mystery_state"),
+                        "error must surface the unknown wire state: {msg}"
+                    );
+                }
+                other => panic!("expected SigningFailed for unknown state, got {other:?}"),
+            }
+        }
+
+        #[tokio::test]
+        async fn test_sign_message_surfaces_polling_timeout() {
+            let mock_server = MockServer::start().await;
+            let vault_key = keypair_from_seed(&[13u8; 32]).unwrap();
+            let vault_pubkey = keypair_pubkey(&vault_key);
+            let mut signer = initialized_signer(&mock_server, vault_pubkey);
+            signer.poll_interval_ms = 1;
+            signer.poll_timeout_ms = 20;
+
+            mount_post(&mock_server).await;
+            Mock::given(method("GET"))
+                .and(path_regex(r"^/api/v1/transactions/.+$"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "id": FORDEFI_TX_ID,
+                    "state": "waiting_for_approval",
+                })))
+                .mount(&mock_server)
+                .await;
+
+            match signer.sign_message(b"payload").await {
+                Err(SignerError::RemoteApiError(msg)) => {
+                    assert!(
+                        msg.contains("polling timeout"),
+                        "timeout error must identify itself: {msg}"
+                    );
+                    assert!(
+                        msg.contains(FORDEFI_TX_ID),
+                        "timeout error must include tx_id for follow-up: {msg}"
+                    );
+                }
+                other => panic!("expected RemoteApiError on deadline exhaustion, got {other:?}"),
+            }
+        }
+
+        #[tokio::test]
+        async fn test_sign_message_rejects_signature_not_matching_original_bytes() {
+            // A compromised Fordefi tenant returning a signature that
+            // doesn't verify against the caller's original bytes must not
+            // reach the caller. This is the message-signing analogue of
+            // sign_transaction's pre-mutation signature check.
+            let mock_server = MockServer::start().await;
+            let vault_key = keypair_from_seed(&[14u8; 32]).unwrap();
+            let vault_pubkey = keypair_pubkey(&vault_key);
+            let signer = initialized_signer(&mock_server, vault_pubkey);
+
+            // Sign DIFFERENT bytes than what the caller submits.
+            let different_bytes = b"different payload";
+            let bad_sig = keypair_sign_message(&vault_key, different_bytes);
+
+            mount_post(&mock_server).await;
+            mount_get_sequence(
+                &mock_server,
+                vec![json!({
+                    "id": FORDEFI_TX_ID,
+                    "state": "signed",
+                    "signatures": [{ "data": STANDARD.encode(bad_sig.as_ref()) }],
+                })],
+            )
+            .await;
+
+            let caller_message = b"original payload";
+            match signer.sign_message(caller_message).await {
+                Err(SignerError::SigningFailed(_)) => {}
+                other => panic!(
+                    "expected SigningFailed for signature not matching caller bytes, got {other:?}"
+                ),
+            }
+        }
+
+        #[tokio::test]
+        async fn test_sign_message_rejects_malformed_signature_payloads() {
+            enum Expected {
+                Signing,
+                Serialization,
+            }
+            let cases: &[(&str, serde_json::Value, Expected)] = &[
+                (
+                    "missing signatures",
+                    json!({ "id": FORDEFI_TX_ID, "state": "signed" }),
+                    Expected::Signing,
+                ),
+                (
+                    "empty signatures array",
+                    json!({ "id": FORDEFI_TX_ID, "state": "signed", "signatures": [] }),
+                    Expected::Signing,
+                ),
+                (
+                    "signature data not base64",
+                    json!({
+                        "id": FORDEFI_TX_ID,
+                        "state": "signed",
+                        "signatures": [{ "data": "!!! not base64 !!!" }],
+                    }),
+                    Expected::Serialization,
+                ),
+                (
+                    "signature wrong length",
+                    json!({
+                        "id": FORDEFI_TX_ID,
+                        "state": "signed",
+                        "signatures": [{ "data": STANDARD.encode(b"short") }],
+                    }),
+                    Expected::Signing,
+                ),
+            ];
+
+            for (name, body, expected) in cases {
+                let mock_server = MockServer::start().await;
+                let vault_key = keypair_from_seed(&[15u8; 32]).unwrap();
+                let vault_pubkey = keypair_pubkey(&vault_key);
+                let signer = initialized_signer(&mock_server, vault_pubkey);
+
+                mount_post(&mock_server).await;
+                mount_get_sequence(&mock_server, vec![body.clone()]).await;
+
+                let result = signer.sign_message(b"payload").await;
+                match (expected, result) {
+                    (Expected::Signing, Err(SignerError::SigningFailed(_))) => {}
+                    (Expected::Serialization, Err(SignerError::SerializationError(_))) => {}
+                    (_, other) => panic!("case {name:?}: unexpected result {other:?}"),
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn test_sign_message_sends_expected_request_shape() {
+            // Documents the wire contract: the POST body carries
+            // type=solana_message, details.type=personal_message_type,
+            // base64-encoded raw_data, and the `sign_mode: auto` field.
+            // An accidental rename in types.rs or mod.rs would trip this.
+            let mock_server = MockServer::start().await;
+            let vault_key = keypair_from_seed(&[16u8; 32]).unwrap();
+            let vault_pubkey = keypair_pubkey(&vault_key);
+            let signer = initialized_signer(&mock_server, vault_pubkey);
+
+            let message = b"shape test";
+            let sig = keypair_sign_message(&vault_key, message);
+
+            mount_post(&mock_server).await;
+            mount_get_sequence(
+                &mock_server,
+                vec![json!({
+                    "id": FORDEFI_TX_ID,
+                    "state": "signed",
+                    "signatures": [{ "data": STANDARD.encode(sig.as_ref()) }],
+                })],
+            )
+            .await;
+
+            signer.sign_message(message).await.unwrap();
+
+            let requests = mock_server.received_requests().await.unwrap();
+            let post = requests
+                .iter()
+                .find(|r| r.method == wiremock::http::Method::POST)
+                .expect("POST request was sent");
+            let body: serde_json::Value = serde_json::from_slice(&post.body).unwrap();
+            assert_eq!(body["type"], "solana_message");
+            assert_eq!(body["signer_type"], "api_signer");
+            assert_eq!(body["sign_mode"], "auto");
+            assert_eq!(body["details"]["type"], "personal_message_type");
+            assert_eq!(body["details"]["chain"], "solana_devnet");
+            assert_eq!(body["details"]["raw_data"], STANDARD.encode(message));
+            // Idempotence header must be present and a valid UUID.
+            let id_header = post
+                .headers
+                .get("x-idempotence-id")
+                .expect("X-Idempotence-Id must be set")
+                .to_str()
+                .unwrap();
+            uuid::Uuid::parse_str(id_header).expect("X-Idempotence-Id must parse as UUID");
+        }
+    }
+
+    // ---- is_available tests ------------------------------------------
+
+    mod is_available_tests {
+        use super::signer_for;
+        use crate::sdk_adapter::{keypair_from_seed, keypair_pubkey};
+        use crate::traits::SolanaSigner;
+        use serde_json::json;
+        use wiremock::{
+            matchers::{method, path as mock_path},
+            Mock, MockServer, ResponseTemplate,
+        };
+
+        const VAULT_PATH: &str = "/api/v1/vaults/test-vault";
+
+        #[tokio::test]
+        async fn test_is_available_returns_false_when_uninitialized() {
+            let mock_server = MockServer::start().await;
+            let signer = signer_for(&mock_server);
+            assert!(!signer.is_available().await);
+            // No HTTP request was made — uninitialized signers short-circuit
+            // before reaching Fordefi.
+            assert!(mock_server.received_requests().await.unwrap().is_empty());
+        }
+
+        #[tokio::test]
+        async fn test_is_available_success() {
+            let mock_server = MockServer::start().await;
+            let vault_key = keypair_from_seed(&[17u8; 32]).unwrap();
+            let vault_pubkey = keypair_pubkey(&vault_key);
+
+            Mock::given(method("GET"))
+                .and(mock_path(VAULT_PATH))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "id": "test-vault",
+                    "type": "solana",
+                    "address": vault_pubkey.to_string(),
+                })))
+                .expect(1)
+                .mount(&mock_server)
+                .await;
+
+            let mut signer = signer_for(&mock_server);
+            signer.public_key = Some(vault_pubkey);
+            assert!(signer.is_available().await);
+        }
+
+        #[tokio::test]
+        async fn test_is_available_returns_false_on_non_solana_type() {
+            let mock_server = MockServer::start().await;
+            let vault_key = keypair_from_seed(&[18u8; 32]).unwrap();
+            let vault_pubkey = keypair_pubkey(&vault_key);
+
+            Mock::given(method("GET"))
+                .and(mock_path(VAULT_PATH))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "id": "test-vault",
+                    "type": "evm",
+                })))
+                .expect(1)
+                .mount(&mock_server)
+                .await;
+
+            let mut signer = signer_for(&mock_server);
+            signer.public_key = Some(vault_pubkey);
+            assert!(!signer.is_available().await);
+        }
+
+        #[tokio::test]
+        async fn test_is_available_returns_false_on_http_failure() {
+            let mock_server = MockServer::start().await;
+            let vault_key = keypair_from_seed(&[19u8; 32]).unwrap();
+            let vault_pubkey = keypair_pubkey(&vault_key);
+
+            Mock::given(method("GET"))
+                .and(mock_path(VAULT_PATH))
+                .respond_with(ResponseTemplate::new(500))
+                .expect(1)
+                .mount(&mock_server)
+                .await;
+
+            let mut signer = signer_for(&mock_server);
+            signer.public_key = Some(vault_pubkey);
+            assert!(!signer.is_available().await);
         }
     }
 }

@@ -66,6 +66,7 @@ impl From<serde_json::Error> for SignerError {
     feature = "fireblocks",
     feature = "cdp",
     feature = "dfns",
+    feature = "fordefi",
     feature = "para",
     feature = "crossmint"
 ))]
