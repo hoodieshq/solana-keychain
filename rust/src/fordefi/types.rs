@@ -145,14 +145,14 @@ pub struct CreateTransactionRequest {
     pub vault_id: String,
     pub signer_type: &'static str,
     #[serde(rename = "type")]
-    pub type_: &'static str,
+    pub kind: &'static str,
     pub details: SolanaTransactionDetails,
 }
 
 #[derive(Serialize)]
 pub struct SolanaTransactionDetails {
     #[serde(rename = "type")]
-    pub type_: &'static str,
+    pub kind: &'static str,
     pub chain: &'static str,
     pub data: String,
     pub push_mode: &'static str,
@@ -188,7 +188,7 @@ pub struct CreateMessageRequest {
     pub vault_id: String,
     pub signer_type: &'static str,
     #[serde(rename = "type")]
-    pub type_: &'static str,
+    pub kind: &'static str,
     pub sign_mode: &'static str,
     pub details: SolanaMessageDetails,
 }
@@ -196,7 +196,7 @@ pub struct CreateMessageRequest {
 #[derive(Serialize)]
 pub struct SolanaMessageDetails {
     #[serde(rename = "type")]
-    pub type_: &'static str,
+    pub kind: &'static str,
     pub chain: &'static str,
     pub raw_data: String,
 }
@@ -228,7 +228,7 @@ pub struct FordefiSignature {
 #[derive(Deserialize, Debug)]
 pub struct VaultResponse {
     #[serde(rename = "type")]
-    pub type_: String,
+    pub vault_type: String,
     #[serde(default)]
     pub address: Option<String>,
 }

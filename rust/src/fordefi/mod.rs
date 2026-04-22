@@ -156,10 +156,10 @@ impl FordefiSigner {
         let path = format!("/api/v1/vaults/{}", self.vault_id);
         let response: VaultResponse = self.get_json(&path).await?;
 
-        if response.type_ != "solana" {
+        if response.vault_type != "solana" {
             return Err(SignerError::ConfigError(format!(
                 "Fordefi vault {} has type {:?}; expected \"solana\"",
-                self.vault_id, response.type_
+                self.vault_id, response.vault_type
             )));
         }
 
@@ -351,7 +351,6 @@ impl FordefiSigner {
     /// Returns the raw response; status-code and payload handling is
     /// the caller's responsibility because different Fordefi endpoints
     /// emit different error envelopes.
-    #[allow(dead_code)] // Consumed by sign_transaction / sign_message in later commits.
     async fn signed_post_json(
         &self,
         path: &str,
@@ -414,9 +413,9 @@ impl SolanaSigner for FordefiSigner {
         let body = CreateTransactionRequest {
             vault_id: self.vault_id.clone(),
             signer_type: "api_signer",
-            type_: "solana_transaction",
+            kind: "solana_transaction",
             details: SolanaTransactionDetails {
-                type_: "solana_serialized_transaction_message",
+                kind: "solana_serialized_transaction_message",
                 chain: self.chain,
                 data: STANDARD.encode(&local_message_bytes),
                 push_mode: "manual",
@@ -501,10 +500,10 @@ impl SolanaSigner for FordefiSigner {
         let body = CreateMessageRequest {
             vault_id: self.vault_id.clone(),
             signer_type: "api_signer",
-            type_: "solana_message",
+            kind: "solana_message",
             sign_mode: "auto",
             details: SolanaMessageDetails {
-                type_: "personal_message_type",
+                kind: "personal_message_type",
                 chain: self.chain,
                 raw_data: STANDARD.encode(message),
             },
@@ -557,7 +556,7 @@ impl SolanaSigner for FordefiSigner {
         }
         let path = format!("/api/v1/vaults/{}", self.vault_id);
         match self.get_json::<VaultResponse>(&path).await {
-            Ok(vault) => vault.type_ == "solana",
+            Ok(vault) => vault.vault_type == "solana",
             Err(e) => {
                 log::error!("Fordefi is_available vault probe failed: {e}");
                 false
