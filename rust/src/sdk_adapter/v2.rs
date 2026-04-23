@@ -4,10 +4,14 @@
 #[allow(unused_imports)]
 pub use solana_sdk::hash::Hash;
 #[allow(unused_imports)]
-pub use solana_sdk::instruction::{AccountMeta, Instruction};
+pub use solana_sdk::instruction::{AccountMeta, CompiledInstruction, Instruction};
 #[allow(unused_imports)]
-pub use solana_sdk::message::Message;
+pub use solana_sdk::message::{v0::Message as V0Message, Message, VersionedMessage};
 pub use solana_sdk::pubkey::Pubkey;
+// v2's `solana_sdk::compute_budget` is deprecated in favor of the standalone
+// `solana-compute-budget-interface` crate. Aliased to match v3's path name.
+#[allow(unused_imports)]
+pub use solana_compute_budget_interface_v2 as compute_budget;
 pub use solana_sdk::signature::{Keypair, Signature};
 pub use solana_sdk::signer::Signer;
 pub use solana_sdk::transaction::{Transaction, VersionedTransaction};
@@ -24,6 +28,7 @@ pub fn keypair_pubkey(keypair: &Keypair) -> Pubkey {
 }
 
 /// Derive a keypair from a 32-byte seed (v2 adapter)
+#[allow(dead_code)]
 pub fn keypair_from_seed(seed: &[u8]) -> Result<Keypair, String> {
     #[allow(deprecated)]
     solana_sdk::signer::keypair::keypair_from_seed(seed).map_err(|e| e.to_string())

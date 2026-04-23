@@ -36,6 +36,7 @@ cdp = [
     "dep:hex",
 ]
 dfns = ["dep:reqwest", "dep:hex", "dep:ed25519-dalek", "dep:p256", "dep:sha2", "dep:rsa"]
+fordefi = ["dep:reqwest", "dep:p256", "dep:hex", "dep:uuid"]
 all = [
     "memory",
     "vault",
@@ -48,11 +49,17 @@ all = [
     "para",
     "crossmint",
     "dfns",
+    "fordefi",
 ]
 
 # SDK version selection (mutually exclusive)
-sdk-v2 = ["dep:solana-sdk"]
-sdk-v3 = ["dep:solana-sdk-v3", "dep:solana-shred-version-v3", "dep:solana-signature"]
+sdk-v2 = ["dep:solana-sdk", "dep:solana-compute-budget-interface-v2"]
+sdk-v3 = [
+    "dep:solana-sdk-v3",
+    "dep:solana-shred-version-v3",
+    "dep:solana-signature",
+    "dep:solana-compute-budget-interface-v3",
+]
 
 # WARNING: DO NOT ENABLE IN PRODUCTION
 # This feature logs full API error responses which may contain sensitive information
@@ -70,6 +77,11 @@ solana-sdk-v3 = { package = "solana-sdk", version = "=3.0.0", optional = true }
 solana-shred-version-v3 = { package = "solana-shred-version", version = "=3.0.0", optional = true }
 # Pin solana-signature to avoid v3.3.0 where DecodeError doesn't implement std::error::Error
 solana-signature = { version = ">=3.1, <3.3", optional = true }
+# ComputeBudget program ID — v2's solana_sdk::compute_budget is deprecated and
+# directs users to this standalone crate; v3's solana_sdk no longer re-exports it
+# at all. Using the standalone crate on both SDKs keeps the adapter symmetric.
+solana-compute-budget-interface-v2 = { package = "solana-compute-budget-interface", version = "=2.2.2", optional = true }
+solana-compute-budget-interface-v3 = { package = "solana-compute-budget-interface", version = "=3.0.0", optional = true }
 
 # Core dependencies
 async-trait = "0.1.89"

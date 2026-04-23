@@ -5,9 +5,17 @@
 pub use solana_sdk_v3::hash::Hash;
 #[allow(unused_imports)]
 pub use solana_sdk_v3::instruction::{AccountMeta, Instruction};
+// v3 relocated `CompiledInstruction` to `solana_message`; v2 kept it in
+// `solana_sdk::instruction`. Aliasing to match v2's path name.
 #[allow(unused_imports)]
-pub use solana_sdk_v3::message::Message;
+pub use solana_sdk_v3::message::compiled_instruction::CompiledInstruction;
+#[allow(unused_imports)]
+pub use solana_sdk_v3::message::{v0::Message as V0Message, Message, VersionedMessage};
 pub use solana_sdk_v3::pubkey::Pubkey;
+// v3's solana-sdk no longer exposes `compute_budget` — use the standalone
+// `solana-compute-budget-interface` crate, aliased to match v2's path name.
+#[allow(unused_imports)]
+pub use solana_compute_budget_interface_v3 as compute_budget;
 pub use solana_sdk_v3::signature::{Keypair, Signature};
 #[allow(unused_imports)]
 pub use solana_sdk_v3::signer::Signer;
