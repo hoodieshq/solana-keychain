@@ -37,7 +37,7 @@
     "prettier": "^3.7.4",
     "rollup": "^4.59.0",
     "typescript": "^5.9.3",
-    "vitest": "^4.0.10"
+    "vitest": "^4.1.0"
   },
   "prettier": "@solana/prettier-config-solana",
   "pnpm": {
